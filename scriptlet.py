@@ -32,6 +32,16 @@ ADDED_DEVICES = {
   }
 }
 
+def find_fdset(name):
+  """
+  Find the fdset corresponding to the given opaque name.
+  :param name: The opaque name
+  """
+  for fdset in run_command('query-fdsets'):
+    for fd in fdset['fds']:
+      if fd.get('opaque', '').endswith(':' + name):
+        return '/dev/fdset/{}'.format(int(fdset['fdset-id']))
+  return None
 
 def remap_storage(dev, drive):
   """
@@ -43,19 +53,44 @@ def remap_storage(dev, drive):
   qdev = dev['qdev']
   inserted = dev['inserted']
   fdset = 'fdset{}'.format(inserted['file'].split('/')[-1])
+  node_name = inserted['node-name']
+  driver = inserted['drv']
 
-  log_info('[macOS scriptlet] Remapping disk {} to {}'.format(inserted['node-name'], drive))
+  log_info('[macOS scriptlet] Remapping disk {} to {}'.format(node_name, drive))
 
-  # Add a blockdev with the same FDset
-  run_qmp({'execute': 'blockdev-add',
-           'arguments': {'aio': 'native',
-                         'cache': {'direct': True, 'no-flush': False},
-                         'discard': 'unmap',
-                         'driver': inserted['drv'],
-                         'filename': inserted['file'],
-                         'locking': 'off',
-                         'node-name': fdset,
-                         'read-only': inserted['ro']}})
+  if driver not in ['host_device', 'qcow2']:
+    fail('[macOS scriptlet] unrecognized driver {}'.format(driver))
+
+  blockdev = {'discard': 'unmap',
+              'driver': inserted['drv'],
+              'node-name': fdset}
+
+  file = {'filename': inserted['file'], 'locking': 'off', 'read-only': inserted['ro']}
+
+  if driver == 'host_device':
+    # In the case of a non-QCOW2-backed device, simply pass it through
+    blockdev['aio'] = 'native'
+    blockdev['cache'] = {'direct': True, 'no-flush': False}
+    blockdev.update(file)
+  elif driver == 'qcow2':
+    # In the case of a QCOW2-backed device, reconstruct the right parameters
+    file['driver'] = 'file'
+    file['aio'] = 'threads'
+    file['cache'] = {'direct': False, 'no-flush': False}
+    blockdev['file'] = file
+
+    if find_fdset(node_name + '_backing0') != None:
+      blockdev['backing'] = node_name + '_backing0'
+
+    data_file = find_fdset(node_name + '_raw')
+    if data_file != None:
+      blockdev['data-file'] = {'driver': 'host_device',
+                               'filename': data_file,
+                               'aio': 'threads',
+                               'cache': {'direct': False, 'no-flush': False}}
+
+  # Add the remapped blockdev
+  run_qmp({'execute': 'blockdev-add', 'arguments': blockdev})
 
   # Attach this blockdev to the SATA drive
   qom_set(path='/machine/peripheral/{}'.format(drive), property='drive', value=fdset)
@@ -148,7 +183,7 @@ def patch_config(devices):
   # Add placeholder SATA disks
   sata_count = 0
   for (name, device) in devices.items():
-    if (device['type'] == 'disk' and not name.startswith('iso-volume')
+    if (device['type'] == 'disk' and not name.startswith('iso-')
                                  and device.get('path', '/') == '/'):
       conf.append({'name': 'device "sata{}"'.format(sata_count),
                    'comment': 'Automatically generated SATA disk',
