@@ -174,9 +174,17 @@ def patch_config(devices):
           device['entries'][key] = value
     conf.append(device)
 
+  # Incus 7.6+ already provides SPICE audio. Only add it on older versions.
+  has_spice_audio = any([device['name'].startswith('audiodev ') and
+                        device['entries'].get('driver') == 'spice'
+                        for device in initial_conf])
+
   # Add necessary devices
   added = {'{} "{}"'.format(prefix, name): value for (prefix, devices) in ADDED_DEVICES.items()
                                                  for (name, value) in devices.items()}
+  if has_spice_audio:
+    added.pop('audiodev "snd0"', None)
+    added.pop('device "qemu_audio"', None)
   for (name, entries) in added.items():
     conf.append({'name': name, 'entries': entries})
 
